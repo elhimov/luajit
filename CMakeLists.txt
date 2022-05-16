@@ -89,12 +89,7 @@ if(CMAKE_LIBRARY_ARCHITECTURE)
   AppendFlags(TARGET_C_FLAGS -DLUA_MULTILIB='"lib/${CMAKE_LIBRARY_ARCHITECTURE}"')
 endif()
 
-# Since the assembler part does NOT maintain a frame pointer, it's
-# pointless to slow down the C part by not omitting it. Debugging,
-# tracebacks and unwinding are not affected -- the assembler part
-# has frame unwind information and GCC emits it where needed (x64)
-# or with -g.
-AppendFlags(CMAKE_C_FLAGS -fomit-frame-pointer -fno-stack-protector)
+AppendFlags(CMAKE_C_FLAGS -fno-stack-protector)
 
 # Redefined to benefit from expanding macros in gdb.
 set(CMAKE_C_FLAGS_DEBUG "-g -ggdb3")
@@ -188,6 +183,37 @@ endif()
 option(LUAJIT_DISABLE_SYSPROF "LuaJIT platform and Lua profiler support" OFF)
 if(LUAJIT_DISABLE_SYSPROF)
   AppendFlags(TARGET_C_FLAGS -DLUAJIT_DISABLE_SYSPROF)
+  AppendFlags(CMAKE_C_FLAGS -fomit-frame-pointer)
+else()
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+    (
+      CMAKE_SYSTEM_PROCESSOR STREQUAL "i386" OR
+      CMAKE_SYSTEM_PROCESSOR STREQUAL "i686" OR
+      CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+    )
+  )
+    # XXX: Libunwind can be provided externally.
+    if(NOT LIBUNWIND_LIBRARIES)
+      find_package(LibUnwind MODULE QUIET)
+    endif()
+
+    if(NOT LIBUNWIND_FOUND AND NOT LIBUNWIND_LIBRARIES)
+      set(LUAJIT_DISABLE_SYSPROF ON)
+      AppendFlags(TARGET_C_FLAGS -DLUAJIT_DISABLE_SYSPROF)
+      AppendFlags(CMAKE_C_FLAGS -fomit-frame-pointer)
+      message(STATUS "Libunwind was not found, sysprof is disabled")
+
+      # XXX: CMake sets those variables globally, so using the `unset` here
+      # doesn't really clear them out of the parent scope. As stated in the
+      # `unset` documentation, to force a variable reference of the form ${VAR}
+      # to return an empty string, you need to use `set(<variable> "")`.
+      set(LIBUNWIND_INCLUDE_DIR "" PARENT_SCOPE)
+      set(LIBUNWIND_LIBRARIES "" PARENT_SCOPE)
+      set(LIBUNWIND_FOUND FALSE PARENT_SCOPE)
+    else()
+      AppendFlags(CMAKE_C_FLAGS -fno-omit-frame-pointer -fasynchronous-unwind-tables)
+    endif()
+  endif()
 endif()
 
 # Switch to harder (and slower) hash function when a collision

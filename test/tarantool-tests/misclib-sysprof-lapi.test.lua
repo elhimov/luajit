@@ -1,10 +1,11 @@
 -- Sysprof is implemented for x86 and x64 architectures only.
 local ffi = require("ffi")
+-- luacheck: globals is_excluded
 require("utils").skipcond(
   jit.arch ~= "x86" and jit.arch ~= "x64" or jit.os ~= "Linux"
-    or ffi.abi("gc64"),
+    or ffi.abi("gc64") or is_excluded(),
   jit.arch.." architecture or "..jit.os..
-  " OS is NIY for sysprof"
+  " OS is NIY for sysprof, or the test suite was excluded"
 )
 
 local tap = require("tap")
