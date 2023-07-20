@@ -4,6 +4,11 @@
 import re
 import gdb
 import sys
+import itertools
+
+def log(msg):
+    gdb.write(msg + '\n')
+    pass
 
 # make script compatible with the ancient Python {{{
 
@@ -164,6 +169,7 @@ LJ_DUALNUM = None
 
 LJ_GCVMASK = ((1 << 47) - 1)
 LJ_TISNUM = None
+LJ_TISGCV = LJ_T['STR'] + 1
 PADDING = None
 
 # These constants are meaningful only for 'LJ_64' mode.
@@ -179,6 +185,14 @@ def itype(o):
 
 def mref(typename, obj):
     return cast(typename, obj['ptr64'] if LJ_GC64 else obj['ptr32'])
+
+uintptr_t = gdb.lookup_type('uintptr_t')
+gcobjptr_t = gdb.lookup_type('GCobj').pointer()
+def gcref2(obj):
+    return obj['gcptr32'].cast(uintptr_t).cast(gcobjptr_t)
+
+def gcrefu(obj):
+    return obj['gcptr64'] if LJ_GC64 else obj['gcptr32']
 
 def gcref(obj):
     return cast('GCobj *', obj['gcptr64'] if LJ_GC64
@@ -263,6 +277,14 @@ def tvislightud(o):
     else:
         return itype(o) == LJ_T['LIGHTUD']
 
+def tvisgcv(o):
+    return (itype(o) - LJ_TISGCV) > (LJ_T['NUMX'] - LJ_TISGCV)
+
+def tviswhite(o):
+    return tvisgcv(o) and gcval(o).iswhite()
+
+
+
 def strdata(obj):
     # String is printed with pointer to it, thanks to gdb. Just strip it.
     try:
@@ -284,9 +306,536 @@ def funcproto(func):
     return cast('GCproto *',
         mref('char *', func['pc']) - gdb.lookup_type('GCproto').sizeof)
 
+
+class GCList(object):
+    def __init__(self, r):
+        log('GCList.__init__: r={}'.format(r))
+        self.r = r
+
+    def __iter__(self):
+        r = self.r
+        while gcref(r) != 0x0:
+            yield r
+            r = gcnext(r)
+
+import bisect
+
+class SortedList(object):
+    def __init__(self, key):
+        self.__key = key
+        self.__keys = None
+        self.__objects = None
+        
+    def __iter__(self):
+        return iter(self.__objects)
+
+    def insert(self, o):
+        key = self.__key(o)
+        i = bisect.bisect(self.__keys, key)
+        self.__keys.insert(i, key)
+        self.__objects.insert(i, o)
+
+
+class GCState(object):
+    LJ_GC_WHITE0 = 0x01
+    LJ_GC_WHITE1 = 0x02
+    LJ_GC_BLACK = 0x04
+#define LJ_GC_FINALIZED	0x08
+#define LJ_GC_WEAKKEY	0x08
+#define LJ_GC_WEAKVAL	0x10
+#define LJ_GC_CDATA_FIN	0x10
+#define LJ_GC_FIXED	0x20
+#define LJ_GC_SFIXED	0x40
+
+    LJ_GC_WHITES = LJ_GC_WHITE0 | LJ_GC_WHITE1
+    LJ_GC_COLORS = LJ_GC_WHITES | LJ_GC_BLACK
+#define LJ_GC_WEAK	(LJ_GC_WEAKKEY | LJ_GC_WEAKVAL)
+
+
+    def __init__(self, gc):
+        self.__gc = gc
+        self.__gray = []
+        self.__currentwhite = gc['currentwhite']
+
+    def otherwhite(self):
+        return self.__currentwhite ^ self.LJ_GC_WHITES
+
+    def tviswhite(tv):
+        return tvisgcv(tv) and gcval(tv).iswhite()
+
+    def markobj(self, o): # gc_markobj
+        if o.iswhite(obj2gco(o)):
+            self.mark(obj2gco(o))
+
+    def marktv(self, tv): # gc_marktv
+        assert not tvisgcv(tv) or (~itype(tv) == gcval(tv)['gch']['gct'])
+        if tviswhite(tv):
+            self.mark(gcval(tv))
+
+    def mark(self, o): # gc_mark
+        gct = o['gch']['gct']
+        assert o.iswhite() and not o.isdead(self)
+        o.white2gray()
+        if gct == LJ_T['UDATA']:
+            mt = tabref(gco2ud(o)['metatable'])
+            o.gray2black()
+            if mt:
+                self.markobj(mt)
+            self.markobj(tabref(gco2ud(o)['env']))
+        # elif gct == LJ_T['UPVAL']:
+        #     GCupval *uv = gco2uv(o)
+        #     self.marktv(g, uvval(uv))
+        #     if uv['closed']:
+        #         o.gray2black()
+        elif gct != LJ_T['STR'] and gct != LJ_T['CDATA']:
+            assert gct in [
+                LJ_T['FUNC'],
+                LJ_T['TAB'],
+                LJ_T['THREAD'],
+                LJ_T['PROTO'],
+                LJ_T['TRACE'],
+            ]
+    #         setgcrefr(o->gch.gclist, g->gc.gray)
+    #         setgcref(g->gc.gray, o)
+
+    # def marktrace(traceno):
+    #     o = obj2gco(traceref(G2J(g), traceno))
+    #     assert traceno != G2J(g)->cur.traceno
+    #     if o.iswhite():
+    #         o.white2gray()
+    #         setgcrefr(o->gch.gclist, g->gc.gray)
+    #         setgcref(g->gc.gray, o)
+    
+class GCObj(object):
+    gct_tab = i2notu32(LJ_T['TAB'])
+    gcotypes = None
+
+    @staticmethod
+    def gco2str(o): return o['str']
+
+    @staticmethod
+    def gco2uv(o): return o['uv']
+
+    @staticmethod
+    def gco2pt(o): return o['pt']
+
+    @staticmethod
+    def gco2fn(o): return o['fn']
+
+    @staticmethod
+    def gco2cd(o): return o['cd']
+
+    @staticmethod
+    def gco2tab(o): return o['tab']
+
+    @staticmethod
+    def gco2ud(o): return o['ud']
+
+    @staticmethod
+    def tabref(r):
+        return gcref(r)['tab'].address
+
+    @staticmethod
+    def tabref(r):
+        return gcref(r)['tab'].address
+
+    @staticmethod
+    def strref(r):
+        return gcref(r)['str'].address
+
+    @classmethod
+    def from_gcref(cls, r):
+        if gcotypes is None:
+            gcotypes = {
+                LJ_T['NIL']     : None,
+                LJ_T['FALSE']   : None,
+                LJ_T['TRUE']    : None,
+                LJ_T['LIGHTUD'] : None,
+                LJ_T['STR']     : None,
+                LJ_T['UPVAL']   : None,
+                LJ_T['THREAD']  : (GCThread, cls.gco2th),
+                LJ_T['PROTO']   : (GCProto, cls.gco2pt),
+                LJ_T['FUNC']    : GCFunc,
+                LJ_T['TRACE']   : (GCTrace, cls.gco2th),
+                LJ_T['CDATA']   : None,
+                LJ_T['TAB']     : (GCTab, cls.gco2tab),
+                LJ_T['UDATA']   : (GCUData, cls.gco2ud),
+            }
+        gct = gcref(r)['gch']['gct']
+        gcotype, gco2type = gcotypes.get(gct)
+        return gcotype(gco2type(gcref(r)))
+
+    def __init__(self, o):
+        self._o = o
+        self.__marked = False
+
+    def __iter(self):
+        while 
+
+    @property
+    def marked(self):
+        return self.__marked
+
+    def iswhite(self):
+        return self.marked & GCState.LJ_GC_WHITES
+
+    def isblack(self):
+        return self.marked & GCState.LJ_GC_BLACK
+
+    def isgray(self):
+        return not (self.marked & GCState.LJ_GC_COLORS)
+
+    def white2gray(self):
+        self.marked &= ~GCState.LJ_GC_WHITES
+
+    def gray2black(self):
+        self.marked |= GCState.LJ_GC_BLACK
+
+    def isdead(self, gs):
+        return self.marked & gs.otherwhite() & GCState.LJ_GC_WHITES
+
+    def mark(self):
+        self.__marked = True
+
+    def traverse(self):
+        pass
+
+
+class GCTab(GCObj):
+    def __init__(self, r):
+        super(GCObj, self).__init__(r)
+
+    def traverse(self, s): # gc_traverse_tab
+        keys = None
+        values = None
+        for key in keys:
+            pass
+
+
+class GCFunc(GCObj):
+    FF_LUA = 0
+    FF_C = 1
+    cgproto_type = gtype('GCproto')
+
+    def __init__(self, r):
+        super(GCObj, self).__init__(r)
+
+    def traverse(self, gs): # gc_traverse_func
+        gs.markobj(tabref(self.env()))
+        if self.isluafunc():
+            proto = self.funcproto()
+            assert self.nupvalues() <= proto['sizeuv']
+            gs.markobj(proto)
+            for i in range(0, self.nupvalues()):
+                gs.markobj(gcref(self._o['l']['uvptr'] + i)['uv'])
+        else:
+            for i in range(0, self.nupvalues()):
+                gs.marktv(self._o['c']['upvalue'] + i)
+
+    def ffid(self):
+        return self._o['c']['ffid']
+
+    def isluafunc(self):
+        return self.ffid() == self.FF_LUA
+    
+    def iscfunc(self):
+        return self.ffid() == self.FF_C
+
+    def isffunc(self):
+        return self.ffid() > self.FF_C
+
+    def env(self):
+        return self._o['c']['env']
+
+    def nupvalues(self):
+        return self._o['c']['nupvalues']
+
+    def funcproto(self):
+        return funcproto(self._o['l'])
+
+
+class GCProto(GCObj):
+    def __init__(self, r):
+        super(GCProto, self).__init__(r)
+
+    def traverse(self, gs): # gc_traverse_proto
+        self.chunkname().white2gray()
+        for i in range(-self._o['sizekgc'], 0):
+            gs.markobj(self.proto_kgc(i))
+        self._o['trace'] and gs.marktrace(self._o['trace'])
+
+    def proto_kgc(self, idx):
+        gcref(mref('GCRef *', self._o['k'])[idx])
+
+    def chunkname(self): # proto_chunkname
+        return strref(self._o['chunkname'])
+
+class GCTrace(GCObj):
+    REF_TRUE = gdb.parse_and_eval('REF_TRUE')
+    IR_KGC = gdb.parse_and_eval('IR_KGC')
+    IR_KNULL = gdb.parse_and_eval('IR_KNULL')
+
+    IRT_NUM = gdb.parse_and_eval('IRT_NUM')
+    IRT_I64 = gdb.parse_and_eval('IRT_I64')
+    IRT_U64 = gdb.parse_and_eval('IRT_U64')
+    IRT_P64 = gdb.parse_and_eval('IRT_P64')
+    IRT_LIGHTUD = gdb.parse_and_eval('IRT_LIGHTUD')
+
+    IRT_IS64 = (1<<IRT_NUM)|(1<<IRT_I64)|(1<<IRT_U64)|(1<<IRT_P64)|(1<<IRT_LIGHTUD)
+
+    IRT_TYPE = gdb.parse_and_eval('IRT_TYPE')
+
+    def __init__(self, r):
+        super(GCObj, self).__init__(r)
+
+    def traverse(self, gs): # gc_traverse_trace
+        if self._o['traceno'] == 0:
+            return
+        for ref in range(self._o['nk'], self.REF_TRUE):
+            ir = self._o['ir'] + ref
+            if ir['o'] == self.IR_KGC:
+                gs.markobj(self.ir_kgc(ir))
+            if self.irt_is64(ir['t']) and ir['o'] != self.IR_KNULL:
+                ref += 1
+        self._o['link'] and gs.marktrace(self._o['link'])
+        self._o['nextroot'] and gs.marktrace(self._o['nextroot'])
+        self._o['nextside'] and gs.marktrace(self._o['nextside'])
+        gs.markobj(gcref(self._o['startpt']))
+
+    @staticmethod
+    def ir_kgc(ir):
+        return gcref(ir[LJ_GC64]['gcr'])
+
+    @classmethod
+    def irt_is64(cls, t):
+        return (cls.IRT_IS64 >> cls.irt_type(t)) & 1
+
+    @classmethod
+    def irt_type(cls, t):
+        return t['irt'] & cls.IRT_TYPE
+
+class GCThread(GCObj):
+    def __init__(self, r):
+        super(GCObj, self).__init__(r)
+
+    # def traverse(self, gs): # gc_traverse_thread
+    #     TValue *o, *top = th->top;
+    #     for (o = tvref(th->stack)+1+LJ_FR2; o < top; o++)
+    #         gs.marktv(o);
+    #     gs['state'] == GCSatomic {
+    #         top = tvref(th->stack) + th->stacksize;
+    #         for (; o < top; o++)  /* Clear unmarked slots. */
+    #         setnilV(o);
+    #     }
+    #     gs.markobj(tabref(th->env));
+    #     lj_state_shrinkstack(th, self._traverse_frames(gs))
+
+    # def _traverse_frames(self, gs): # gc_traverse_frames
+    # TValue *frame, *top = th->top-1, *bot = tvref(th->stack);
+    # /* Note: extra vararg frame not skipped, marks function twice (harmless). */
+    # for (frame = th->base-1; frame > bot+LJ_FR2; frame = frame_prev(frame)) {
+    #     GCfunc *fn = frame_func(frame);
+    #     TValue *ftop = frame;
+    #     if (isluafunc(fn)) ftop += funcproto(fn)->framesize;
+    #     if (ftop > top) top = ftop;
+    #     if (!LJ_FR2) gc_markobj(g, fn);  /* Need to mark hidden function (or L). */
+    # }
+    # top++;  /* Correct bias of -1 (frame == base-1). */
+    # if (top > tvref(th->maxstack)) top = tvref(th->maxstack);
+    # return (MSize)(top - bot);  /* Return minimum needed stack size. */
+
+
+
+def gctraverse(g):
+    gc = g['gc']
+    stats = [ '{key}: {value}'.format(key = f, value = gc[f]) for f in (
+        'total', 'threshold', 'debt', 'estimate', 'stepmul', 'pause'
+    ) ]
+
+    # Duplicate objects list
+    root = gc['root']
+    s = SortedList(gcrefu)
+    for r in GCList(root):
+        s.insert(r)
+
+    # dfksd = klsdfj
+    # for r in s:
+    #     r.traverse
+
+
+    stats += [ 'sweepstr: {sweepstr}/{strmask}'.format(
+        sweepstr = gc['sweepstr'],
+        # String hash mask (size of hash table - 1).
+        strmask = g['strmask'] + 1,
+    ) ]
+
+    # stats += [ '{key}: {number} objects'.format(
+    #     key = stat,
+    #     number = handler(gc[stat])
+    # ) for stat, handler in gclen.items() ]
+
+    for stat, handler in gclen.items():
+        number, distrib = handler(gc[stat])
+        stats.append('{key}: {number} objects:\n\t{distrib}'.format(
+            key = stat,
+            number = number,
+            distrib = '\n\t'.join(distrib),
+        ))
+
+    return '\n'.join(map(lambda s: '\t' + s, stats))
+
+
+def gcobjects(start, end=0x0):
+    r = start
+    count = 0
+    while gcref(r) != end:
+        if not count % 100000:
+            log('count={}'.format(count))
+        if count > 50000:
+            break
+        count += 1
+        yield r
+        r = gcnext(r)
+
+distrib_tab_bounds = [0, 1, 2, 3, 10, 100, 1000]
+distrib_tab_bounds.sort()
+def map_size_to_bound(size):
+    for bound in distrib_tab_bounds:
+        if size <= bound:
+            return bound
+    return bound + 1
+
+
+class GCDetector(object):
+    def __init__(self, name, bucket_mapper):
+        self.__name = name
+        self.__bucket_mapper = bucket_mapper
+        self.__buckets = {}
+
+    @property
+    def name(self):
+        return self.__name
+
+    @property
+    def buckets(self):
+        return self.__buckets
+
+    def detect(self, r):
+        bucket = self.__bucket_mapper(r)
+        if bucket is None:
+            return
+        n = self.__buckets.setdefault(bucket, 0) + 1
+        self.__buckets[bucket] = n
+
+    # def __str__(self):
+    #     s = str()
+    #     for gct in sorted(self.buckets.keys()):
+    #         s += ib_stat.append('{gct}: {num_gct}'.format(
+    #             gct = typenames(i2notu32(gct)),
+    #             num_gct = distrib[gct],
+    #         ))
+
+
+class GCDistribution(object):
+    gct_tab = i2notu32(LJ_T['TAB'])
+
+    def map_size_to_bound(size, bounds):
+        for bound in bounds:
+            if size <= bound:
+                return bound
+        return bound + 1
+
+    def __init__(self, gclist, obj_limit=None, tab_bounds=None):
+        self.gclist = gclist
+        self.tab_bounds = tab_bounds
+
+        self.buckets_by_gct = {}
+        self.buckets_by_tabsize = {}
+
+        if obj_limit is not None:
+            gclist = itertools.islice(gclist, obj_limit)
+
+        gcdetectors = []
+        gcdetectors.append(GCDetector('objects', lambda gco: int(gco['gch']['gct'])))
+        if self.tab_bounds is not None:
+            self.tab_bounds.sort()
+
+            def bucket_by_tabsize(gco):
+                if gco['gch']['gct'] != self.gct_tab:
+                    return None
+                tabsize = int(gco['tab']['asize'])
+                lower_bound = 0
+                for bound in self.tab_bounds:
+                    if tabsize <= bound:
+                        return '{}-{}'.format(lower_bound, bound) if lower_bound != bound else bound
+                return '{}+'.format(bound)
+
+            gcdetectors.append(GCDetector('table sizes', bucket_by_tabsize))
+
+        for r in gclist:
+            gco = gcref(r)
+            for d in gcdetectors:
+                d.detect(gco)
+            count += 1
+            if not count % 100000:
+                log('[{}]={}'.format(count, gco))
+
+    def __str__(self):
+        pass
+
+def gcdistrib(root, end=0x0):
+    count = 0
+    distrib = {}
+    distrib_tab = {}
+
+    gct_tab = i2notu32(LJ_T['TAB'])
+    log('gct_tab={}'.format(gct_tab))
+
+    for r in GCList(root):
+        gco = gcref(r)
+        gct = int(gco['gch']['gct'])
+        n = distrib.setdefault(gct, 0) + 1
+        distrib[gct] = n
+        if gct == gct_tab:
+            tabsize = int(gco['tab']['asize'])
+            bound = map_size_to_bound(tabsize)
+            n = distrib_tab.setdefault(bound, 0) + 1
+            distrib_tab[bound] = n
+        count += 1
+        if not count % 10000:
+            log('[{}]={} gct={}'.format(count, gco, gct))
+        if count > 15000:
+            break
+
+    distrib_stat = []
+    for gct in sorted(distrib.keys()):
+        distrib_stat.append('{gct}: {num_gct}'.format(
+            gct = typenames(i2notu32(gct)),
+            num_gct = distrib[gct],
+        ))
+        if gct == gct_tab:
+            lower_bound = 0
+            tab_stat = []
+            # for bound in distrib_tab_bounds:
+            for bound in sorted(distrib_tab.keys()):
+                log('bound={}'.format(bound))
+                log('lower_bound={}'.format(lower_bound))
+                # log('{}-{}'.format(lower_bound, bound))
+                tab_stat.append('\t{}: {}'.format(
+                    bound if lower_bound == bound else '{}-{}'.format(lower_bound, bound),
+                    distrib_tab[bound],
+                ))
+                lower_bound = bound + 1
+
+            distrib_stat.append('\tsizes:\n{}'.format(u'\t\n'.join(tab_stat)))
+            print('\t\n'.join(tab_stat))
+    return count, distrib_stat
+
 def gclistlen(root, end=0x0):
     count = 0
     while(gcref(root) != end):
+        if not count % 100000:
+            log('count={} obj={}'.format(count, root))
         count += 1
         root = gcnext(root)
     return count
@@ -300,12 +849,13 @@ def gcringlen(root):
         return 1 + gclistlen(gcnext(root), gcref(root))
 
 gclen = {
-    'root': gclistlen,
-    'gray': gclistlen,
-    'grayagain': gclistlen,
-    'weak': gclistlen,
+    # 'root': gclistlen,
+    'root': gcdistrib,
+    # 'gray': gclistlen,
+    # 'grayagain': gclistlen,
+    # 'weak': gclistlen,
     # XXX: gc.mmudata is a ring-list.
-    'mmudata': gcringlen,
+    # 'mmudata': gcringlen,
 }
 
 # The generator that implements frame iterator.
@@ -515,10 +1065,18 @@ def dump_gc(g):
         strmask = g['strmask'] + 1,
     ) ]
 
-    stats += [ '{key}: {number} objects'.format(
-        key = stat,
-        number = handler(gc[stat])
-    ) for stat, handler in gclen.items() ]
+    # stats += [ '{key}: {number} objects'.format(
+    #     key = stat,
+    #     number = handler(gc[stat])
+    # ) for stat, handler in gclen.items() ]
+
+    for stat, handler in gclen.items():
+        number, distrib = handler(gc[stat])
+        stats.append('{key}: {number} objects:\n\t{distrib}'.format(
+            key = stat,
+            number = number,
+            distrib = '\n\t'.join(distrib),
+        ))
 
     return '\n'.join(map(lambda s: '\t' + s, stats))
 
