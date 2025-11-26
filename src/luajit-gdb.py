@@ -375,6 +375,7 @@ def frames(L):
         if framelink_prev < framelink:
             framelink = framelink_prev
         else:
+            framelink = framelink_prev
             break
 
 def lightudV(tv):
@@ -524,8 +525,20 @@ def dump_framelink(L, fr):
         ),
         d=cast('TValue *', fr) - cast('TValue *', frame_prev(fr)),
         f=dump_lj_tfunc(fr - LJ_FR2),
-        # f='FFFFFFFFFF',
     )
+
+
+def dump_framelink2(fr):
+    return '{addr} [    ] FRAME: [{pp}] delta={d}, {f}'.format(
+        addr=dump_framelink_slot_address(fr),
+        pp='PP' if frame_ispcall(fr) else '{frname}{p}'.format(
+            frname=frametypes(int(frame_type(fr))),
+            p='P' if frame_typep(fr) & FRAME_P else ''
+        ),
+        d=cast('TValue *', fr) - cast('TValue *', frame_prev(fr)),
+        f=dump_lj_tfunc(fr - LJ_FR2),
+    )
+
 
 def dump_stack_slot(L, slot, base=None, top=None):
     base = base or L['base']
@@ -539,6 +552,7 @@ def dump_stack_slot(L, slot, base=None, top=None):
         M='M' if slot == mref('TValue *', L['maxstack']) else ' ',
         value=dump_tvalue(slot),
     )
+
 
 def dump_stack_slot2(L, slot, base=None, top=None):
     base = base or L['base']
@@ -559,7 +573,16 @@ def dump_stack_slot2(L, slot, base=None, top=None):
         value=value,
     )
 
-class Stack(object):
+
+class LuaState(object):
+
+    class Frame(object):
+        def __init__(self, L):
+            pass
+
+        def __repr__(self):
+            pass
+
     def __init__(self, L):
         self.L = L
         self.base = L['base']
@@ -589,34 +612,68 @@ class Stack(object):
                 break
             framelink = frame_prev(framelink)
 
-def print_stack_slots(L, offset = 0):
-    L = Stack(L)
+    def is_frame(self, slot):
+        frame_type(slot)
+        frame_ispcall(slot)
+
+
+    def dump_framelink(L, fr):
+        if fr == frame_sentinel(L):
+            return '{addr} [S   ] FRAME: dummy L'.format(
+                addr=dump_framelink_slot_address(fr),
+            )
+        return '{addr} [    ] FRAME: [{pp}] delta={d}, {f}'.format(
+            addr=dump_framelink_slot_address(fr),
+            pp='PP' if frame_ispcall(fr) else '{frname}{p}'.format(
+                frname=frametypes(int(frame_type(fr))),
+                p='P' if frame_typep(fr) & FRAME_P else ''
+            ),
+            d=cast('TValue *', fr) - cast('TValue *', frame_prev(fr)),
+            f=dump_lj_tfunc(fr - LJ_FR2),
+        )
+
+
+
+def print_stack_slots(L, offset=0):
+    L = LuaState(L)
 
     # Red zone slots
     gdb.write(
         '{padding} Red zone: {nredslots: >2} slots {padding}\n'.format(
-            padding = '-' * len(PADDING),
-            nredslots = L.num_slots(True),
+            padding='-' * len(PADDING),
+            nredslots=L.num_slots(True),
         )
     )
     for slot in L.slots(True):
-        gdb.write(dump_stack_slot(L.L, slot) + '\n')
+        gdb.write(dump_stack_slot2(L.L, slot) + '\n')
 
     # General slots
-    gdb.write(str(L.num_slots(False)) + '\n')
     gdb.write(
         '{padding} Stack: {nstackslots: >5} slots {padding}\n'.format(
-            padding = '-' * len(PADDING),
-            nstackslots = str(L.num_slots(False)),
+            padding='-' * len(PADDING),
+            nstackslots=str(L.num_slots(False)),
         )
     )
+    for framelink, frametop in L.frames():
+        gdb.write('frametop={:#x}\n'.format(int(frametop.cast(gdb.lookup_type('uint64_t')))))
+        gdb.write('framelink={:#x}\n'.format(int(framelink.cast(gdb.lookup_type('uint64_t')))))
+        # gdb.write('framelink={}\n'.format(framelink))
+
     # Display maximum slot
     gdb.write(dump_stack_slot(L.L, L.maxstack) + '\n')
     # Collapse slots between maximum and top
     if L.top + offset != L.maxstack:
         gdb.write('.......... {} slots\n'.format(L.maxstack - L.top - offset))
     for slot in L.slots(False, offset):
-        gdb.write(dump_stack_slot(L.L, slot) + '\n')
+        gdb.write(dump_stack_slot2(L.L, slot) + '\n')
+
+        # # Dump all data slots in the (framelink, top) interval.
+        # dump.extend([
+        #     dump_stack_slot2(L, framelink + offset, base, top)
+        #         for offset in range(frametop - framelink, 0, -1)  # noqa: E131
+        # ])
+        # # Dump frame slot (2 slots in case of GC64).
+        # dump.append(dump_framelink(L, framelink))
 
 
 def dump_stack_summary(L, base=None, top=None):
@@ -843,6 +900,40 @@ The command receives a GCtab adress and dumps the table contents:
             ))
 
 
+class LJDumpFrame(LJBase):
+    '''
+lj-fr <TValue *>
+
+The command receives a pointer to <tv> (TValue address) and dumps
+the type and some info related to it.
+
+* LJ_TNIL: nil
+* LJ_TFALSE: false
+* LJ_TTRUE: true
+* LJ_TLIGHTUD: light userdata @ <gcr>
+* LJ_TSTR: string <string payload> @ <gcr>
+* LJ_TUPVAL: upvalue @ <gcr>
+* LJ_TTHREAD: thread @ <gcr>
+* LJ_TPROTO: proto @ <gcr>
+* LJ_TFUNC: <LFUNC|CFUNC|FFUNC>
+  <LFUNC>: Lua function @ <gcr>, <nupvals> upvalues, <chunk:line>
+  <CFUNC>: C function <mcode address>
+  <FFUNC>: fast function #<ffid>
+* LJ_TTRACE: trace <traceno> @ <gcr>
+* LJ_TCDATA: cdata @ <gcr>
+* LJ_TTAB: table @ <gcr> (asize: <asize>, hmask: <hmask>)
+* LJ_TUDATA: userdata @ <gcr>
+* LJ_TNUMX: number <numeric payload>
+
+Whether the type of the given address differs from the listed above, then
+error message occurs.
+    '''
+
+    def invoke(self, arg, from_tty):
+        tv = cast('TValue *', parse_arg(arg))
+        gdb.write('{}\n'.format(dump_framelink2(tv)))
+
+
 class LJDumpStack(LJBase):
     '''
 lj-stack [<lua_State *>]
@@ -1003,6 +1094,7 @@ def load(event=None):
         'lj-tv':    LJDumpTValue,
         'lj-str':   LJDumpString,
         'lj-tab':   LJDumpTable,
+        'lj-fr':    LJDumpFrame,
         'lj-stack': LJDumpStack,
         'lj-stack-slots': LJDumpStackSlots,
         'lj-state': LJState,
