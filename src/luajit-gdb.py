@@ -151,6 +151,12 @@ def frame_islua(framelink):
     return frametypes(int(frame_type(framelink))) == 'L' \
         and int(frame_ftsz(framelink)) > 0
 
+def frame_gc(framelink):
+    return gcval(framelink - 1) if LJ_FR2 else gcref(framelink['fr']['func'])
+
+def frame_func(framelink):
+    return frame_gc(framelink)['fn']
+
 def frame_prev(framelink):
     return frame_prevl(framelink) if frame_islua(framelink) \
         else frame_prevd(framelink)
@@ -204,6 +210,57 @@ def gcval(obj):
 
 def gcnext(obj):
     return gcref(obj)['gch']['nextgc']
+
+LJ_GC_WHITE0 = 0x01
+LJ_GC_WHITE1 = 0x02
+LJ_GC_BLACK = 0x04
+LJ_GC_WHITES = LJ_GC_WHITE0 | LJ_GC_WHITE1
+LJ_GC_COLORS = LJ_GC_WHITES | LJ_GC_BLACK
+
+def iswhite(obj):
+    return obj['gch']['marked'] & LJ_GC_WHITES
+
+def isblack(obj):
+    return obj['gch']['marked'] & LJ_GC_BLACK
+
+def isgray(obj):
+    return not (obj['gch']['marked'] & LJ_GC_COLORS)
+
+def otherwhite(g):
+    return g['gc']['currentwhite'] ^ LJ_GC_WHITES
+
+def isdead(g, obj):
+    return obj['gch']['marked'] & otherwhite(g) & LJ_GC_WHITES
+
+def ffid(self):
+    return self._o['c']['ffid']
+
+#define isluafunc(fn)	((fn)->c.ffid == FF_LUA)
+#define iscfunc(fn)	((fn)->c.ffid == FF_C)
+#define isffunc(fn)	((fn)->c.ffid > FF_C)
+#define funcproto(fn) \
+#   check_exp(isluafunc(fn), (GCproto *)(mref((fn)->l.pc, char)-sizeof(GCproto)))
+#define sizeCfunc(n)	(sizeof(GCfuncC)-sizeof(TValue)+sizeof(TValue)*(n))
+#define sizeLfunc(n)	(sizeof(GCfuncL)-sizeof(GCRef)+sizeof(GCRef)*(n))
+
+def isluafunc(fn):
+    return fn['c']['ffid'] == self.FF_LUA
+
+def iscfunc(self):
+    return self.ffid() == self.FF_C
+
+def isffunc(self):
+    return self.ffid() > self.FF_C
+
+def env(self):
+    return self._o['c']['env']
+
+def nupvalues(self):
+    return self._o['c']['nupvalues']
+
+def funcproto(self):
+    return funcproto(self._o['l'])
+
 
 def L(L=None):
     # lookup a symbol for the main coroutine considering the host app
@@ -281,8 +338,10 @@ def tvisgcv(o):
     return (itype(o) - LJ_TISGCV) > (LJ_T['NUMX'] - LJ_TISGCV)
 
 def tviswhite(o):
-    return tvisgcv(o) and gcval(o).iswhite()
+    return tvisgcv(o) and iswhite(gcval(o))
 
+def tvref(r):
+    return mref('TValue *', r)
 
 
 def strdata(obj):
@@ -325,87 +384,24 @@ class SortedList(object):
         self.__key = key
         self.__keys = None
         self.__objects = None
-        
-    def __iter__(self):
-        return iter(self.__objects)
 
     def insert(self, o):
         key = self.__key(o)
         i = bisect.bisect(self.__keys, key)
+        if i != len(self) and self.__keys[i] == key:
+            return self.__objects[i]
         self.__keys.insert(i, key)
         self.__objects.insert(i, o)
+        return o
+
+    def get(self, o):
+        key = self.__key(o)
+        i = bisect.bisect(self.__keys, key)
+        if i != len(self) and self.__keys[i] == key:
+            return self.__objects[i]
+        return self.__objects[i]
 
 
-class GCState(object):
-    LJ_GC_WHITE0 = 0x01
-    LJ_GC_WHITE1 = 0x02
-    LJ_GC_BLACK = 0x04
-#define LJ_GC_FINALIZED	0x08
-#define LJ_GC_WEAKKEY	0x08
-#define LJ_GC_WEAKVAL	0x10
-#define LJ_GC_CDATA_FIN	0x10
-#define LJ_GC_FIXED	0x20
-#define LJ_GC_SFIXED	0x40
-
-    LJ_GC_WHITES = LJ_GC_WHITE0 | LJ_GC_WHITE1
-    LJ_GC_COLORS = LJ_GC_WHITES | LJ_GC_BLACK
-#define LJ_GC_WEAK	(LJ_GC_WEAKKEY | LJ_GC_WEAKVAL)
-
-
-    def __init__(self, gc):
-        self.__gc = gc
-        self.__gray = []
-        self.__currentwhite = gc['currentwhite']
-
-    def otherwhite(self):
-        return self.__currentwhite ^ self.LJ_GC_WHITES
-
-    def tviswhite(tv):
-        return tvisgcv(tv) and gcval(tv).iswhite()
-
-    def markobj(self, o): # gc_markobj
-        if o.iswhite(obj2gco(o)):
-            self.mark(obj2gco(o))
-
-    def marktv(self, tv): # gc_marktv
-        assert not tvisgcv(tv) or (~itype(tv) == gcval(tv)['gch']['gct'])
-        if tviswhite(tv):
-            self.mark(gcval(tv))
-
-    def mark(self, o): # gc_mark
-        gct = o['gch']['gct']
-        assert o.iswhite() and not o.isdead(self)
-        o.white2gray()
-        if gct == LJ_T['UDATA']:
-            mt = tabref(gco2ud(o)['metatable'])
-            o.gray2black()
-            if mt:
-                self.markobj(mt)
-            self.markobj(tabref(gco2ud(o)['env']))
-        # elif gct == LJ_T['UPVAL']:
-        #     GCupval *uv = gco2uv(o)
-        #     self.marktv(g, uvval(uv))
-        #     if uv['closed']:
-        #         o.gray2black()
-        elif gct != LJ_T['STR'] and gct != LJ_T['CDATA']:
-            assert gct in [
-                LJ_T['FUNC'],
-                LJ_T['TAB'],
-                LJ_T['THREAD'],
-                LJ_T['PROTO'],
-                LJ_T['TRACE'],
-            ]
-    #         setgcrefr(o->gch.gclist, g->gc.gray)
-    #         setgcref(g->gc.gray, o)
-
-    # def marktrace(traceno):
-    #     o = obj2gco(traceref(G2J(g), traceno))
-    #     assert traceno != G2J(g)->cur.traceno
-    #     if o.iswhite():
-    #         o.white2gray()
-    #         setgcrefr(o->gch.gclist, g->gc.gray)
-    #         setgcref(g->gc.gray, o)
-    
 class GCObj(object):
     gct_tab = i2notu32(LJ_T['TAB'])
     gcotypes = None
@@ -430,10 +426,6 @@ class GCObj(object):
 
     @staticmethod
     def gco2ud(o): return o['ud']
-
-    @staticmethod
-    def tabref(r):
-        return gcref(r)['tab'].address
 
     @staticmethod
     def tabref(r):
@@ -467,10 +459,11 @@ class GCObj(object):
 
     def __init__(self, o):
         self._o = o
-        self.__marked = False
+        self.__marked = o['marked']
+        self.__gclist = None
 
-    def __iter(self):
-        while 
+    def setgcnext(self, o):
+        self.__gclist = o
 
     @property
     def marked(self):
@@ -491,11 +484,8 @@ class GCObj(object):
     def gray2black(self):
         self.marked |= GCState.LJ_GC_BLACK
 
-    def isdead(self, gs):
-        return self.marked & gs.otherwhite() & GCState.LJ_GC_WHITES
-
-    def mark(self):
-        self.__marked = True
+    def isdead(self, gc):
+        return self.marked & gc.otherwhite() & GCState.LJ_GC_WHITES
 
     def traverse(self):
         pass
@@ -518,7 +508,7 @@ class GCFunc(GCObj):
     cgproto_type = gtype('GCproto')
 
     def __init__(self, r):
-        super(GCObj, self).__init__(r)
+        super(GCFunc, self).__init__(r)
 
     def traverse(self, gs): # gc_traverse_func
         gs.markobj(tabref(self.env()))
@@ -531,6 +521,8 @@ class GCFunc(GCObj):
         else:
             for i in range(0, self.nupvalues()):
                 gs.marktv(self._o['c']['upvalue'] + i)
+        return sizeLfunc((MSize)fn->l.nupvalues) if self.isluafunc() \
+                else sizeCfunc((MSize)fn->c.nupvalues);
 
     def ffid(self):
         return self._o['c']['ffid']
@@ -563,12 +555,18 @@ class GCProto(GCObj):
         for i in range(-self._o['sizekgc'], 0):
             gs.markobj(self.proto_kgc(i))
         self._o['trace'] and gs.marktrace(self._o['trace'])
+        return self._o['sizept']
 
     def proto_kgc(self, idx):
         gcref(mref('GCRef *', self._o['k'])[idx])
 
     def chunkname(self): # proto_chunkname
         return strref(self._o['chunkname'])
+
+class GCUpval(GCObj):
+    def uvval(self):
+        return mref((uv_)->v, TValue)
+
 
 class GCTrace(GCObj):
     REF_TRUE = gdb.parse_and_eval('REF_TRUE')
@@ -584,9 +582,6 @@ class GCTrace(GCObj):
     IRT_IS64 = (1<<IRT_NUM)|(1<<IRT_I64)|(1<<IRT_U64)|(1<<IRT_P64)|(1<<IRT_LIGHTUD)
 
     IRT_TYPE = gdb.parse_and_eval('IRT_TYPE')
-
-    def __init__(self, r):
-        super(GCObj, self).__init__(r)
 
     def traverse(self, gs): # gc_traverse_trace
         if self._o['traceno'] == 0:
@@ -615,35 +610,311 @@ class GCTrace(GCObj):
         return t['irt'] & cls.IRT_TYPE
 
 class GCThread(GCObj):
-    def __init__(self, r):
-        super(GCObj, self).__init__(r)
+    def __traverse_frames(self, gc): # gc_traverse_frames
+        top = self._o['top'] - 1
+        bot = tvref(self._o['stack'])
+        # Note: extra vararg frame not skipped, marks function twice (harmless).
 
-    # def traverse(self, gs): # gc_traverse_thread
-    #     TValue *o, *top = th->top;
-    #     for (o = tvref(th->stack)+1+LJ_FR2; o < top; o++)
-    #         gs.marktv(o);
-    #     gs['state'] == GCSatomic {
-    #         top = tvref(th->stack) + th->stacksize;
-    #         for (; o < top; o++)  /* Clear unmarked slots. */
-    #         setnilV(o);
-    #     }
-    #     gs.markobj(tabref(th->env));
-    #     lj_state_shrinkstack(th, self._traverse_frames(gs))
+        for frame, frametop in frames(self._o):
+            fn = frame_func(frame)
+            ftop = frame
+            if isluafunc(fn):
+                ftop += funcproto(fn)['framesize']
+            if ftop > top:
+                top = ftop
+            if not LJ_FR2:
+                gc.markobj(fn) # Need to mark hidden function (or L).
+        top += 1 # Correct bias of -1 (frame == base-1).
+        if top > tvref(self._o['maxstack']):
+            top = tvref(self._o['maxstack'])
+        return top - bot # Return minimum needed stack size.
 
-    # def _traverse_frames(self, gs): # gc_traverse_frames
-    # TValue *frame, *top = th->top-1, *bot = tvref(th->stack);
-    # /* Note: extra vararg frame not skipped, marks function twice (harmless). */
-    # for (frame = th->base-1; frame > bot+LJ_FR2; frame = frame_prev(frame)) {
-    #     GCfunc *fn = frame_func(frame);
-    #     TValue *ftop = frame;
-    #     if (isluafunc(fn)) ftop += funcproto(fn)->framesize;
-    #     if (ftop > top) top = ftop;
-    #     if (!LJ_FR2) gc_markobj(g, fn);  /* Need to mark hidden function (or L). */
-    # }
-    # top++;  /* Correct bias of -1 (frame == base-1). */
-    # if (top > tvref(th->maxstack)) top = tvref(th->maxstack);
-    # return (MSize)(top - bot);  /* Return minimum needed stack size. */
+        for frame = th->base-1; frame > bot+LJ_FR2; frame = frame_prev(frame):
+            GCfunc *fn = frame_func(frame);
+            TValue *ftop = frame;
+            if isluafunc(fn):
+                ftop += funcproto(fn)->framesize
+            if ftop > top:
+                top = ftop
+            if (!LJ_FR2):
+                gs.markobj(fn)  /* Need to mark hidden function (or L). */
+        top++; # Correct bias of -1 (frame == base-1).
+        if top > tvref(self._o['maxstack']):
+            top = tvref(self._o['maxstack'])
+        return top - bot # Return minimum needed stack size.
 
+    def traverse(self, gc): # gc_traverse_thread
+        TValue *o
+        top = self._o['top']
+        for o = tvref(self._o['stack'])+1+LJ_FR2; o < top; o++:
+            gc.marktv(o)
+        if gc['state'] == GCState.GCSatomic:
+            top = tvref(self._o['stack']) + self._o['stacksize']
+            for (; o < top; o++): # Clear unmarked slots.
+                setnilV(o)
+        gc.markobj(tabref(self._o['env']))
+        lj_state_shrinkstack(th, self.__traverse_frames(gc))
+        return sizeof(lua_State) + sizeof(TValue) * self._o['stacksize']
+
+
+class GCState(object):
+    GCSpause = gdb.parse_and_eval('GCSpause')
+    GCSpropagate = gdb.parse_and_eval('GCSpropagate')
+    GCSatomic = gdb.parse_and_eval('GCSatomic')
+    GCSsweepstring = gdb.parse_and_eval('GCSsweepstring')
+    GCSsweep = gdb.parse_and_eval('GCSsweep')
+    GCSfinalize = gdb.parse_and_eval('GCSfinalize')
+
+    LJ_GC_WHITE0 = 0x01
+    LJ_GC_WHITE1 = 0x02
+    LJ_GC_BLACK = 0x04
+#define LJ_GC_FINALIZED	0x08
+#define LJ_GC_WEAKKEY	0x08
+#define LJ_GC_WEAKVAL	0x10
+#define LJ_GC_CDATA_FIN	0x10
+#define LJ_GC_FIXED	0x20
+#define LJ_GC_SFIXED	0x40
+
+    LJ_GC_WHITES = LJ_GC_WHITE0 | LJ_GC_WHITE1
+    LJ_GC_COLORS = LJ_GC_WHITES | LJ_GC_BLACK
+#define LJ_GC_WEAK	(LJ_GC_WEAKKEY | LJ_GC_WEAKVAL)
+
+    GCROOT_MAX = gdb.parse_and_eval('GCROOT_MAX')
+
+    @classmethod
+    def gcroots(cls, g):
+        for i in range(0, cls.GCROOT_MAX):
+            o = gcref(g['gcroot'][i])
+            if o != 0:
+                yield o
+
+    def __init__(self, gc):
+        self.__gc = gc
+        self.__state = gc['state']
+        self.__gray = None
+        self.__grayl = SortedList()
+        self.__currentwhite = gc['currentwhite']
+
+    def otherwhite(self):
+        return self.__currentwhite ^ self.LJ_GC_WHITES
+
+    def markobj(self, o): # gc_markobj
+        if iswhite(o):
+            self.mark(o)
+
+    def marktv(self, tv): # gc_marktv
+        assert not tvisgcv(tv) or (~itype(tv) == gcval(tv)['gch']['gct'])
+        if tviswhite(tv):
+            self.mark(gcval(tv))
+
+    # wrap 'mark'
+    def mark(self, o):
+        assert iswhite(o) and not isdead(g, o)
+        o = self.__grayl.insert(GCObj(o))
+        self.__mark(o)
+
+    def __mark(self, o): # gc_mark
+        gct = o['gch']['gct']
+        o.white2gray()
+        if gct == LJ_T['UDATA']:
+            mt = tabref(GCObj.gco2ud(o)['metatable'])
+            o.gray2black()
+            if mt:
+                self.markobj(mt)
+            self.markobj(tabref(GCObj.gco2ud(o)['env']))
+        elif gct == LJ_T['UPVAL']:
+            uv = GCObj.gco2uv(o)
+            self.marktv(uvval(uv))
+            if uv['closed']:
+                o.gray2black()
+        elif gct != LJ_T['STR'] and gct != LJ_T['CDATA']:
+            assert gct in [
+                LJ_T['FUNC'],
+                LJ_T['TAB'],
+                LJ_T['THREAD'],
+                LJ_T['PROTO'],
+                LJ_T['TRACE'],
+            ]
+            o.setgcnext(self.__grayl)
+            self.__grayl = o
+
+    # def marktrace(traceno):
+    #     o = obj2gco(traceref(G2J(g), traceno))
+    #     assert traceno != G2J(g)->cur.traceno
+    #     if o.iswhite():
+    #         o.white2gray()
+    #         setgcrefr(o->gch.gclist, g->gc.gray)
+    #         setgcref(g->gc.gray, o)
+
+    def mark_gcroot(self, g):
+        for o in self.gcroots(g):
+            self.markobj(o)
+
+    def mark_start(self, g):
+        self.__gray = None
+        self.__grayagain = None
+        self.__weak = None
+        self.markobj(mainthread(g))
+        self.markobj(tabref(mainthread(g)->env))
+        self.marktv(&g->registrytv)
+        self.mark_gcroot(g);
+        self.__state = self.GCSpropagate
+
+    def propagatemark(self):
+        GCobj *o = gcref(g->gc.gray);
+        gct = o['gch']['gct']
+        assert isgray(o)
+        gray2black(o);
+        setgcrefr(g->gc.gray, o->gch.gclist);  /* Remove from gray list. */
+        self.__gray = o.gclist
+        return o.traverse()
+
+        if (LJ_LIKELY(gct == ~LJ_TTAB)) {
+            GCtab *t = gco2tab(o);
+            if (gc_traverse_tab(g, t) > 0)
+            black2gray(o);  /* Keep weak tables gray. */
+            return sizeof(GCtab) + sizeof(TValue) * t->asize +
+                    (t->hmask ? sizeof(Node) * (t->hmask + 1) : 0);
+        } else if (LJ_LIKELY(gct == ~LJ_TFUNC)) {
+            GCfunc *fn = gco2func(o);
+            gc_traverse_func(g, fn);
+            return isluafunc(fn) ? sizeLfunc((MSize)fn->l.nupvalues) :
+                    sizeCfunc((MSize)fn->c.nupvalues);
+        } else if (LJ_LIKELY(gct == ~LJ_TPROTO)) {
+            GCproto *pt = gco2pt(o);
+            gc_traverse_proto(g, pt);
+            return pt->sizept;
+        } else if (LJ_LIKELY(gct == ~LJ_TTHREAD)) {
+            lua_State *th = gco2th(o);
+            setgcrefr(th->gclist, g->gc.grayagain);
+            setgcref(g->gc.grayagain, o);
+            black2gray(o);  /* Threads are never black. */
+            gc_traverse_thread(g, th);
+            return sizeof(lua_State) + sizeof(TValue) * th->stacksize;
+        } else {
+        #if LJ_HASJIT
+            GCtrace *T = gco2trace(o);
+            gc_traverse_trace(g, T);
+            return ((sizeof(GCtrace)+7)&~7) + (T->nins-T->nk)*sizeof(IRIns) +
+            T->nsnap*sizeof(SnapShot) + T->nsnapmap*sizeof(SnapEntry);
+        #else
+            lua_assert(0);
+            return 0;
+        #endif
+        }
+        pass
+
+    @classmethod
+    def sweep(self, p): # gc_sweep
+        # Mask with other white and LJ_GC_FIXED. Or LJ_GC_SFIXED on shutdown.
+        ow = self.otherwhite()
+        GCobj *o;
+        while (o = gcref(*p)) != NULL:
+            if o->gch.gct == ~LJ_TTHREAD: # Need to sweep open upvalues, too.
+                self.sweep(g, &gco2th(o)->openupval)
+            if (o->gch.marked ^ LJ_GC_WHITES) & ow: # Black or current white?
+                assert not isdead(g, o) or (o->gch.marked & LJ_GC_FIXED)
+                makewhite(g, o)  # Value is alive, change to the current white.
+                p = &o->gch.nextgc
+            else: # Otherwise value is dead, free it.
+                assert isdead(g, o) or ow == LJ_GC_SFIXED
+                setgcrefr(*p, o->gch.nextgc)
+                if o == gcref(g->gc.root):
+                    setgcrefr(g->gc.root, o->gch.nextgc) # Adjust list anchor.
+                gc_freefunc[o->gch.gct - ~LJ_TSTR](g, o)
+        return p
+
+    def onestep(self, gc_state): # gc_onestep
+        g = G(L)
+        gc = g['gc']
+
+        if gc_state == self.GCSpause:
+            return self.mark_start(g)
+        
+        elif gc_state == self.GCSpropagate:
+            if gcref(g->gc.gray) != NULL:
+                return propagatemark(g); # Propagate one gray object.
+            return self.GCSatomic # End of mark phase.
+        
+        elif gc_state == self.GCSatomic:
+            if tvref(g->jit_base): # Don't run atomic phase on trace.
+                return LJ_MAX_MEM
+            self.atomic(g, L)
+            g->gc.sweepstr = 0;
+        #if LUAJIT_SMART_STRINGS
+            g->strbloom.next[0] = 0;
+            g->strbloom.next[1] = 0;
+        #endif
+            return self.GCSsweepstring
+
+        elif gc_state == self.GCSsweepstring:
+            GCSize old = g->gc.total;
+            gc_sweep_str_chain(g, &g->strhash[g->gc.sweepstr++]);  /* Sweep one chain. */
+            if g->gc.sweepstr > g->strmask:
+                g->gc.state = GCSsweep;  /* All string hash chains sweeped. */
+            #if LUAJIT_SMART_STRINGS
+                g->strbloom.cur[0] = g->strbloom.next[0];
+                g->strbloom.cur[1] = g->strbloom.next[1];
+            #endif
+            lua_assert(old >= g->gc.total);
+            g->gc.estimate -= old - g->gc.total;
+            return GCSWEEPCOST
+
+        elif gc_state == self.GCSsweep:
+            GCSize old = g->gc.total;
+            setmref(g->gc.sweep, gc_sweep(g, mref(g->gc.sweep, GCRef), GCSWEEPMAX));
+            lua_assert(old >= g->gc.total);
+            g->gc.estimate -= old - g->gc.total;
+            if (gcref(*mref(g->gc.sweep, GCRef)) == NULL):
+                if (g->strnum <= (g->strmask >> 2) && g->strmask > LJ_MIN_STRTAB*2-1)
+                lj_str_resize(L, g->strmask >> 1);  /* Shrink string table. */
+                if (gcref(g->gc.mmudata)) {  /* Need any finalizations? */
+                g->gc.state = GCSfinalize;
+            #if LJ_HASFFI
+                g->gc.nocdatafin = 1;
+            #endif
+            else:  /* Otherwise skip this phase to help the JIT. */
+                g->gc.state = GCSpause;  /* End of GC cycle. */
+                g->gc.debt = 0;
+            return GCSWEEPMAX*GCSWEEPCOST
+
+        elif gc_state == self.GCSfinalize:
+            if gcref(g->gc.mmudata) != NULL:
+                if (tvref(g->jit_base))  /* Don't call finalizers on trace. */
+                    return LJ_MAX_MEM;
+                gc_finalize(L);  /* Finalize one userdata object. */
+                if (g->gc.estimate > GCFINALIZECOST)
+                    g->gc.estimate -= GCFINALIZECOST;
+                return GCFINALIZECOST;
+        #if LJ_HASFFI
+            if !g->gc.nocdatafin:
+                lj_tab_rehash(L, ctype_ctsG(g)->finalizer);
+        #endif
+            g->gc.state = GCSpause;  /* End of GC cycle. */
+            g->gc.debt = 0
+            return 0
+        else:
+            lua_assert(0);
+            return 0
+
+    def fullgc(self): # lj_gc_fullgc
+        gc_state = self.__gc['state']
+        if gc_state <= self.GCSatomic:
+            setmref(g->gc.sweep, &g->gc.root) # Sweep everything (preserving it).
+            setgcrefnull(g->gc.gray) # Reset lists from partial propagation.
+            setgcrefnull(g->gc.grayagain)
+            setgcrefnull(g->gc.weak)
+            gc_state = self.GCSsweepstring
+            self.__gc['sweepstr'] = 0
+
+        while gc_state == self.GCSsweepstring or gc_state == self.GCSsweep:
+            gc_state = self.onestep(gc_state) # Finish sweep.
+        assert gc_state == self.GCSfinalize or gc_state == self.GCSpause
+
+        # Now perform a full GC.
+        self.__state = self.onestep(self.GCSpause)
+        while self.gc_state != self.GCSpause:
+            gc_state = self.onestep(gc_state)
 
 
 def gctraverse(g):
@@ -652,7 +923,7 @@ def gctraverse(g):
         'total', 'threshold', 'debt', 'estimate', 'stepmul', 'pause'
     ) ]
 
-    # Duplicate objects list
+    # Duplicate objects list to be able to modify
     root = gc['root']
     s = SortedList(gcrefu)
     for r in GCList(root):
